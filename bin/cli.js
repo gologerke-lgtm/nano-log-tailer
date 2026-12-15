@@ -7,6 +7,7 @@ const { values, positionals } = parseArgs({
   options: {
     port: { type: "string", short: "p", default: "4100" },
     level: { type: "string", short: "l", default: "" },
+    json: { type: "boolean", short: "j", default: false },
     webhook: { type: "string", default: "" },
     "alert-pattern": { type: "string", default: "" },
     "cooldown-ms": { type: "string", default: "5000" },
@@ -17,12 +18,13 @@ const { values, positionals } = parseArgs({
 });
 
 if (values.help || !positionals.length) {
-  console.log(`Usage: nano-tail <file...> [options]
+  console.log(`Usage: nano-tail <file-or-glob...> [options]
 
 Options:
   -w, --web                    Start live SSE web console (default port: 4100)
   -p, --port <number>          Web server port (default: 4100)
   -l, --level <level>          Filter terminal output by level (INFO, WARN, ERROR, FATAL)
+  -j, --json                   Output each parsed log entry as single-line JSON (NDJSON)
       --webhook <url>          HTTP/HTTPS webhook URL for ERROR/FATAL or pattern alerts
       --alert-pattern <regex>  Custom regex pattern triggering webhook alerts
       --cooldown-ms <ms>       Minimum cooldown between repeated alerts (default: 5000)
@@ -31,7 +33,7 @@ Options:
   process.exit(values.help ? 0 : 1);
 }
 
-const useColor = !process.env.NO_COLOR && process.stdout.isTTY;
+const useColor = !values.json && !process.env.NO_COLOR && process.stdout.isTTY;
 const COLORS = {
   FATAL: "\x1b[31;1m",
   ERROR: "\x1b[31m",
@@ -52,6 +54,10 @@ const { tailer, server } = createLogServer({
 const levelFilter = values.level.toUpperCase();
 tailer.on("line", (entry) => {
   if (levelFilter && entry.level !== levelFilter) return;
+  if (values.json) {
+    console.log(JSON.stringify(entry));
+    return;
+  }
   const tag = useColor
     ? `${COLORS[entry.level] || ""}[${entry.level}]${COLORS.RESET}`
     : `[${entry.level}]`;

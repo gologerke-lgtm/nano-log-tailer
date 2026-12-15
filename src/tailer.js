@@ -3,10 +3,15 @@ const path = require("node:path");
 const { EventEmitter } = require("node:events");
 const { parseLogLine } = require("./parser");
 
+function hasGlobMagic(pattern) {
+  return /[*?[\]{}]/.test(pattern);
+}
+
 class LogTailer extends EventEmitter {
   constructor(options = {}) {
     super();
-    this.files = (options.files || []).map((f) => path.resolve(f));
+    this.patterns = [...(options.files || [])];
+    this.files = [];
     this.pollIntervalMs = Number(options.pollIntervalMs || 250);
     this.maxHistory = Number(options.maxHistory || 200);
     this.fromStart = Boolean(options.fromStart);
@@ -15,34 +20,73 @@ class LogTailer extends EventEmitter {
     this.counts = { TOTAL: 0, INFO: 0, WARN: 0, ERROR: 0, FATAL: 0, DEBUG: 0 };
     this.timers = [];
     this.watchers = [];
+    this.started = false;
+  }
+
+  _resolvePatterns() {
+    const resolved = new Set();
+    for (const pattern of this.patterns) {
+      if (hasGlobMagic(pattern) && typeof fs.globSync === "function") {
+        const matches = fs.globSync(pattern);
+        for (const m of matches) {
+          const full = path.resolve(m);
+          if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+            resolved.add(full);
+          }
+        }
+      } else {
+        resolved.add(path.resolve(pattern));
+      }
+    }
+    return [...resolved];
   }
 
   start() {
-    for (const filePath of this.files) {
-      this._initFile(filePath);
+    if (this.started) return;
+    this.started = true;
+
+    for (const filePath of this._resolvePatterns()) {
+      this._attachFile(filePath, this.fromStart);
+    }
+
+    if (this.patterns.some(hasGlobMagic)) {
+      const scanTimer = setInterval(() => {
+        for (const filePath of this._resolvePatterns()) {
+          if (!this.state.has(filePath)) {
+            // Newly discovered glob matches are read from byte 0
+            this._attachFile(filePath, true);
+          }
+        }
+      }, Math.max(this.pollIntervalMs * 2, 200));
+      scanTimer.unref();
+      this.timers.push(scanTimer);
     }
   }
 
   stop() {
+    this.started = false;
     for (const t of this.timers) clearInterval(t);
     for (const w of this.watchers) w.close();
     this.timers = [];
     this.watchers = [];
   }
 
-  _initFile(filePath) {
+  _attachFile(filePath, readFromStart) {
+    if (this.state.has(filePath)) return;
+    this.files.push(filePath);
+
     let offset = 0;
     let inode = null;
 
     if (fs.existsSync(filePath)) {
       const stat = fs.statSync(filePath);
       inode = stat.ino;
-      offset = this.fromStart ? 0 : stat.size;
+      offset = readFromStart ? 0 : stat.size;
     }
 
     this.state.set(filePath, { offset, inode, remainder: "" });
 
-    if (this.fromStart && offset === 0 && fs.existsSync(filePath)) {
+    if (readFromStart && offset === 0 && fs.existsSync(filePath)) {
       this._readNewBytes(filePath);
     }
 
@@ -109,6 +153,7 @@ class LogTailer extends EventEmitter {
 
   getStats() {
     return {
+      patterns: this.patterns,
       files: this.files,
       counts: { ...this.counts },
       bufferedLines: this.history.length
